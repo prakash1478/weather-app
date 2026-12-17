@@ -1,0 +1,6 @@
+.env
+weather_agent.log
+__pycache__/
+*.py[cod]
+
+
