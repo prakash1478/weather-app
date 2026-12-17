@@ -10,10 +10,9 @@ SETUP (once)
      FREENEWSAPI_KEY in the .env file. The report location and time are configured there too.
 
 USAGE
-  python app.py
-  Use pythonw.exe app.py on Windows to run without a console window.
-  Keep it running; for automatic startup, create a Task Scheduler task triggered
-  at logon that runs pythonw.exe app.py from this folder.
+  Run python app.py to send one report.
+  Daily scheduling is configured only by .github/workflows/weather-email.yml.
+  Use pythonw.exe app.py on Windows to send without a console window.
 """
 
 import csv
@@ -31,16 +30,9 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, time as dt_time, timedelta, timezone
 from email.header import decode_header, make_header
 from email.message import EmailMessage
 from email.utils import parseaddr
-
-try:
-    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-except ImportError:
-    ZoneInfo = None
-    ZoneInfoNotFoundError = KeyError
 
 API_URL = "https://api.open-meteo.com/v1/forecast"
 NEWS_API_URL = "https://api.freenewsapi.io/v1"
@@ -93,101 +85,6 @@ def check_coords(lat, lon):
     return lat, lon
 
 
-TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})(?:\s*([ap]m))?$", re.IGNORECASE)
-INTERVAL_RE = re.compile(
-    r"^(\d+(?:\.\d+)?)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)?$",
-    re.IGNORECASE,
-)
-
-
-def parse_schedule_times(raw):
-    """Parse comma-separated clock times (24h HH:MM or 12h HH:MM AM/PM) into sorted time objects."""
-    times = set()
-    for part in raw.split(","):
-        token = part.strip()
-        if not token:
-            continue
-        match = TIME_RE.fullmatch(token)
-        if not match:
-            raise ValueError(f"Invalid time '{token}'. Use HH:MM (e.g. 07:30 or 7:30 PM).")
-        hour, minute, meridiem = int(match.group(1)), int(match.group(2)), match.group(3)
-        if not (0 <= minute <= 59):
-            raise ValueError(f"Invalid minute in '{token}'.")
-        if meridiem:
-            if not (1 <= hour <= 12):
-                raise ValueError(f"Invalid 12-hour value in '{token}'.")
-            meridiem = meridiem.lower()
-            if meridiem == "am":
-                hour = 0 if hour == 12 else hour
-            elif hour != 12:
-                hour += 12
-        elif not (0 <= hour <= 23):
-            raise ValueError(f"Invalid 24-hour value in '{token}'.")
-        times.add(dt_time(hour, minute))
-    if not times:
-        raise ValueError("Provide at least one schedule time (e.g. 07:30).")
-    return sorted(times)
-
-
-def parse_interval_minutes(raw):
-    """Parse an interval such as '180', '30m', or '3h' into minutes (>= 1)."""
-    match = INTERVAL_RE.fullmatch(raw.strip())
-    if not match:
-        raise ValueError(f"Invalid interval '{raw}'. Examples: 30m, 3h, or 180.")
-    value = float(match.group(1))
-    unit = (match.group(2) or "m").lower()
-    minutes = value * 60 if unit.startswith("h") else value
-    if minutes < 1:
-        raise ValueError("Schedule interval must be at least 1 minute.")
-    return minutes
-
-
-def format_interval(minutes):
-    """Format an interval in minutes cleanly for console output."""
-    if minutes >= 60 and minutes % 60 == 0:
-        hours = int(minutes // 60)
-        return "1 hour" if hours == 1 else f"{hours} hours"
-    if minutes == 1:
-        return "1 minute"
-    return f"{minutes:g} minutes"
-
-
-def next_scheduled_run(times, after=None):
-    """Return the next timezone-aware datetime matching a configured clock time."""
-    ref = after or datetime.now().astimezone()
-    for t in times:
-        candidate = datetime.combine(ref.date(), t, tzinfo=ref.tzinfo)
-        if candidate > ref:
-            return candidate
-    return datetime.combine(ref.date() + timedelta(days=1), times[0], tzinfo=ref.tzinfo)
-
-
-def sleep_until(target):
-    """Wait for the target datetime without adding a periodic polling delay."""
-    while True:
-        remaining = (target - datetime.now(target.tzinfo)).total_seconds()
-        if remaining <= 0:
-            return
-        time.sleep(remaining)
-
-
-def resolve_timezone(name):
-    """Resolve an IANA timezone, with a Python 3.8 fallback for India Standard Time."""
-    if ZoneInfo is not None:
-        try:
-            return ZoneInfo(name)
-        except (ZoneInfoNotFoundError, ValueError):
-            if name != "Asia/Kolkata":
-                raise ValueError(f"Unknown timezone: {name}")
-    if name == "Asia/Kolkata":
-        return timezone(timedelta(hours=5, minutes=30), name="Asia/Kolkata")
-    if name in ("UTC", "Etc/UTC"):
-        return timezone.utc
-    raise ValueError(
-        f"Timezone data for {name} is unavailable; use Asia/Kolkata or install tzdata."
-    )
-
-
 # ---------- Tool 1: get weather ----------
 def fetch_weather(lat, lon):
     params = {
@@ -231,27 +128,35 @@ def load_env_file(path=None):
 def fetch_news(api_key):
     """Fetch two Indian headlines and two recent international/world headlines."""
     headers = {"X-Api-Key": api_key, "User-Agent": "weather-agent/1.0"}
+    last_request_at = None
 
-    def request_articles(params):
-        url = f"{NEWS_API_URL}/news?{urllib.parse.urlencode(params)}"
+    def request_api(endpoint, params):
+        nonlocal last_request_at
+        if last_request_at is not None:
+            wait = 0.5 - (time.monotonic() - last_request_at)
+            if wait > 0:
+                time.sleep(wait)
+        last_request_at = time.monotonic()
+        url = f"{NEWS_API_URL}/{endpoint}?{urllib.parse.urlencode(params)}"
         request = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(request, timeout=20) as response:
             result = json.load(response)
+        if not isinstance(result, dict):
+            raise RuntimeError("FreeNewsAPI returned an invalid response.")
         if result.get("error"):
             raise RuntimeError(f"FreeNewsAPI request failed: {result['error']}")
-        return result.get("data", [])
+        return result
 
-    india = request_articles({
+    india = request_api("news", {
         "country": "in",
         "language": "en",
         "order_by": "recent",
-    })
-    time.sleep(0.5)
-    international = request_articles({
+    }).get("data", [])
+    international = request_api("news", {
         "topic": "world",
         "language": "en",
         "order_by": "recent",
-    })
+    }).get("data", [])
     india = [article for article in india if article.get("title")]
     international = [article for article in international if article.get("title")]
     if len(india) < 2:
@@ -260,9 +165,19 @@ def fetch_news(api_key):
         raise RuntimeError("FreeNewsAPI returned fewer than two international headlines.")
 
     def normalize(article):
+        url = article.get("original_url")
+        if not url:
+            uuid = article.get("uuid")
+            if not uuid:
+                raise RuntimeError("FreeNewsAPI article has no UUID for fetching its link.")
+            detail = request_api("details", {"uuid": uuid}).get("data", {})
+            url = detail.get("original_url")
+        parsed_url = urllib.parse.urlsplit(url or "")
+        if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+            raise RuntimeError("FreeNewsAPI returned an article without a valid link.")
         return {
             "title": article["title"],
-            "url": article.get("original_url", ""),
+            "url": url,
             "source": {"name": article.get("publisher") or "Unknown source"},
             "publishedAt": article.get("published_at", ""),
         }
@@ -550,42 +465,6 @@ def run_once_safe(lat, lon, sender, password, recipients, news_api_key,
         LOGGER.exception("Report failed; the next scheduled run will retry: %s", error)
 
 
-def run_scheduler(lat, lon, sender, password, recipients, news_api_key,
-                  times=None, interval_minutes=None, run_now=False, tz=None):
-    """Run weather reports on a daily time schedule or repeating interval until interrupted."""
-    if bool(times) == bool(interval_minutes):
-        raise ValueError("Provide either daily times or interval_minutes.")
-
-    if times:
-        label = ", ".join(t.strftime("%H:%M") for t in times)
-        LOGGER.info("Scheduler started for daily time(s) %s in %s.", label, tz or "system local time")
-    else:
-        LOGGER.info("Scheduler started for interval %s.", format_interval(interval_minutes))
-
-    if run_now:
-        run_once_safe(
-            lat, lon, sender, password, recipients, news_api_key,
-            continue_on_error=True,
-        )
-
-    last_target = None
-    while True:
-        if times:
-            now = datetime.now(tz)
-            anchor = max(now, last_target + timedelta(seconds=1)) if last_target else now
-            target = next_scheduled_run(times, after=anchor)
-            last_target = target
-        else:
-            target = datetime.now(tz) + timedelta(minutes=interval_minutes)
-
-        LOGGER.info("Next report scheduled for %s local time.", target.strftime("%Y-%m-%d %H:%M:%S"))
-        sleep_until(target)
-        run_once_safe(
-            lat, lon, sender, password, recipients, news_api_key,
-            continue_on_error=True,
-        )
-
-
 # ---------- Inbox mode: read requests from Gmail ----------
 def check_inbox(sender, password, recipients=None):
     context = ssl.create_default_context()
@@ -672,17 +551,12 @@ def main():
             os.getenv("WEATHER_LAT", ""),
             os.getenv("WEATHER_LON", ""),
         )
-        schedule_times = parse_schedule_times(os.getenv("SEND_TIME", ""))
-        tz = resolve_timezone(os.getenv("TIMEZONE", "Asia/Kolkata"))
-        LOGGER.info(
-            "Starting daily report schedule at %s in %s.",
-            os.getenv("SEND_TIME"),
-            os.getenv("TIMEZONE", "Asia/Kolkata"),
-        )
-        run_scheduler(
+        LOGGER.info("Sending one weather and news report.")
+        run_once_safe(
             lat, lon, sender, password, recipients, news_api_key,
-            times=schedule_times, run_now=False, tz=tz,
+            continue_on_error=False,
         )
+        return 0
     except KeyboardInterrupt:
         LOGGER.info("Scheduler stopped.")
     except (OSError, ValueError, RuntimeError, smtplib.SMTPException,

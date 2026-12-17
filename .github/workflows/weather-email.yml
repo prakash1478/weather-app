@@ -1,0 +1,43 @@
+name: Daily Weather and News Email
+
+on:
+  schedule:
+    # 12:40 Asia/Kolkata is 07:10 UTC.
+    # GitHub scheduled runs are best-effort and can start late.
+    - cron: "10 7 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  send-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Send weather and news email
+        env:
+          # Add these under repository Settings > Secrets and variables > Actions.
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
+          FREENEWSAPI_KEY: ${{ secrets.FREENEWSAPI_KEY }}
+          WEATHER_LAT: "17.6868"
+          WEATHER_LON: "83.2185"
+        run: python app.py
+
+      - name: Save diagnostic log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: weather-agent-log
+          path: weather_agent.log
+          if-no-files-found: ignore
+          retention-days: 7
